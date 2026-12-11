@@ -1,0 +1,806 @@
+/**
+ * Checklist de Pré-Instalação ECTAS - Central de TESTE
+ * Versão de teste, separada da central oficial: planilha, pasta de fotos e endereço próprios.
+ * Integrada à plataforma do Diário de Obra (instalacao-ectas.github.io):
+ *  - o técnico entra com o usuário e a senha do Diário de Obra;
+ *  - o painel do supervisor entra com a senha do Painel do Diário;
+ *  - as obras e os técnicos vêm do Diário; datas e equipamentos da obra vêm da Agenda Técnica;
+ *  - listas de materiais da engenharia (PDF LME/LMH) lidas no painel e conferidas no celular.
+ *
+ * COMO INSTALAR (uma vez): cole este código num projeto novo do Apps Script, rode configurar()
+ * e autorize; Implantar > Nova implantação > App da Web (Executar como: Eu; Quem pode acessar: Qualquer pessoa).
+ * Para os avisos por e-mail: rode instalarAvisos() uma vez.
+ */
+// Senha inicial do administrador. No primeiro acesso ela passa para as Propriedades do script
+// (fora do código) e depois é trocada pelo painel, em Acesso > Minha senha.
+const SENHA_SUPERVISOR = "";   // não usada no teste: o painel usa a senha do Painel do Diário
+const APP_SUPERVISOR = "https://checklist-ectas.github.io/teste/supervisor/";
+const APP_CAMPO = "https://checklist-ectas.github.io/teste/";
+/* Plataforma do Diário de Obra: quem valida usuário e senha é a central do Diário (nada muda nela) */
+const DIARIO_URL = "https://script.google.com/macros/s/AKfycbwm4iDoUQ32nVi2vRhRKCr01LoFGXAkA2zWl3lEWunhhHS2h4_0e3EOEtIzmHSL-LPKrg/exec";
+const DIARIO_CHAVE = "ectas-rdo-campo-2026";
+const AGENDA_URL = "https://script.google.com/macros/s/AKfycbwwf8c85eXDDF_TngCZ6C3dQYYqINQluG8YXNlEQWokHCH2DYIaF6r5wqHFtzv9OTJEHA/exec";
+const DIAS_SESSAO = 30, REVALIDAR_MIN = 15;
+const NOME_PLANILHA = "Checklist ECTAS - TESTE - Base";
+const PASTA_FOTOS = "Checklist ECTAS - TESTE - Fotos e listas";
+const TZ = "America/Sao_Paulo";
+
+const COL_OBRAS = [
+  ["id", "ID Obra"], ["nome", "Obra / Empreendimento"], ["cliente", "Cliente"], ["cidade", "Cidade/UF"],
+  ["modelo", "Modelo / Tipo de ETE"], ["respEctas", "Responsável ECTAS"], ["tecnico", "Técnico responsável (campo)"],
+  ["contato", "Contato do cliente"], ["telefone", "Telefone / E-mail"], ["dataVerificacao", "Data da verificação"],
+  ["previsaoMob", "Previsão de mobilização"], ["dataRealMob", "Data real de mobilização"], ["situacao", "Situação da obra"],
+  ["obs", "Observações gerais"], ["em", "Atualizado em"], ["por", "Atualizado por"], ["liberadoCampo", "Autorizado ao campo em"],
+  ["enviadoCampo", "Checklist enviado pelo técnico em"], ["enviadoPor", "Enviado por"],
+  ["analise", "Análise do supervisor"], ["analiseEm", "Analisado em"], ["analiseObs", "Comentário da análise"],
+  ["liberadoPor", "Autorizado por"], ["analisePor", "Analisado por"], ["tecnicoLogin", "Técnico (usuário do Diário)"]
+];
+const COL_REG = [
+  ["obra", "ID Obra"], ["cod", "Código item"], ["categoria", "Categoria"], ["item", "Item de verificação"],
+  ["etapa", "Etapa limite"], ["status", "Status"], ["parte", "Parte responsável"], ["resp", "Responsável (nome)"],
+  ["prev", "Data prevista"], ["concl", "Data conclusão"], ["link", "Evidência (link foto/doc)"],
+  ["obs", "Observações / Pendências"], ["em", "Última atualização"], ["por", "Atualizado por"],
+  ["pasta", "Pasta das fotos"], ["fotos", "Fotos (ids)"],
+  ["rev", "Análise do item (corrigir / corrigido / aceito)"], ["revObs", "Comentário do supervisor no item"]
+];
+const COL_ITENS = [["codigo", "Código"], ["categoria", "Categoria"], ["item", "Item de verificação"],
+  ["etapa", "Etapa limite"], ["referencia", "Referência"], ["ativo", "Ativo (Sim/Não)"], ["quem", "Quem confere (Supervisor/Campo)"]];
+const COL_TEC = [["nome", "Nome do técnico"], ["codigo", "Código pessoal"], ["telefone", "Telefone (WhatsApp)"], ["ativo", "Ativo (Sim/Não)"], ["email", "E-mail"]];
+const COL_LISTAS = [["uid", "Código interno"], ["obra", "ID Obra"], ["arquivo", "Arquivo PDF"], ["titulo", "Lista"], ["tipo", "Tipo (LME/LMH)"],
+  ["revisao", "Revisão"], ["itens", "Itens (JSON)"], ["pdf", "PDF no Drive (id)"], ["enviadaEm", "Enviada ao campo em"], ["por", "Enviada por"],
+  ["conferencia", "Conferência do técnico (JSON)"], ["conferidoEm", "Conferida em"], ["conferidoPor", "Conferida por"], ["analise", "Decisão do supervisor (JSON)"], ["em", "Atualizado em"]];
+const COL_SUP = [["nome", "Nome do supervisor"], ["email", "E-mail"], ["sal", "Sal"], ["hash", "Senha (código, não é a senha)"], ["ativo", "Ativo (Sim/Não)"], ["admin", "Administrador (Sim/Não)"]];
+const DATAS = ["dataVerificacao", "previsaoMob", "dataRealMob", "prev", "concl"];
+const CARIMBO = ["em", "liberadoCampo", "enviadoCampo", "analiseEm", "enviadaEm", "conferidoEm"];
+const CHAVES = ["id", "obra", "cod", "codigo", "uid"];   // lidas sempre como texto
+
+const ITENS_PADRAO = [
+  ["CIV-01", "Civil", "Bases para os tanques (cotas de nível conforme Guia Civil)", "Mobilização", "Guia Civil"],
+  ["CIV-02", "Civil", "Base para os filtros pressurizados conforme Guia Civil", "Mobilização", "Guia Civil"],
+  ["CIV-03", "Civil", "Base dos sopradores", "Mobilização", "Guia Civil"],
+  ["CIV-04", "Civil", "Base das bombas", "Mobilização", "Guia Civil"],
+  ["CIV-05", "Civil", "Base do painel elétrico", "Mobilização", "Guia Civil"],
+  ["CIV-06", "Civil", "Base para a válvula automática dentro da casa de operação", "Mobilização", "Guia Civil"],
+  ["CIV-07", "Civil", "Construção da casa de operação", "Mobilização", "Guia Civil"],
+  ["CIV-08", "Civil", "Suportes de tubulações", "Montagem", "Guia Civil"],
+  ["CIV-09", "Civil", "Concretagem da calha Parshall", "Montagem", "Guia Civil"],
+  ["CIV-10", "Civil", "Bases de escadas", "Montagem", "Guia Civil"],
+  ["CIV-11", "Civil", "Escada do distribuidor de vazão", "Montagem", "Guia Civil"],
+  ["CIV-12", "Civil", "Bacia de contenção dos químicos", "Start-up", "Guia Civil"],
+  ["CIV-13", "Civil", "Demais itens descritos no Guia Civil (detalhar nas observações)", "Montagem", "Guia Civil"],
+  ["ELE-01", "Elétrica", "Disponibilidade de energia elétrica para a equipe de instalação", "Mobilização", ""],
+  ["ELE-02", "Elétrica", "Caixas de passagem elétrica e dutos corrugados enterrados executados", "Montagem", "Projeto elétrico"],
+  ["ELE-03", "Elétrica", "Alimentação elétrica para o painel de comando conforme projeto", "Testes", "Projeto elétrico"],
+  ["MAT-01", "Materiais", "Materiais das listas disponíveis no local", "Mobilização", "Listas de materiais"],
+  ["MAT-02", "Materiais", "Compra do meio filtrante para os filtros", "Montagem", "Lista de materiais"],
+  ["MAT-03", "Materiais", "Itens dos filtros: crepinas superior e inferior e demais conexões", "Montagem", "Lista de materiais"],
+  ["MON-01", "Montagem", "Posicionamento dos tanques", "Mobilização", ""],
+  ["TES-01", "Testes", "Disponibilidade de água para testes (preferencialmente com caminhão-pipa)", "Testes", ""],
+  ["STA-01", "Start-up", "Insumos para start-up", "Start-up", ""],
+  ["SEG-01", "Segurança", "Integração de segurança e documentação de acesso da equipe liberadas", "Mobilização", "Exigências do cliente / NRs"],
+  ["CIV-14", "Civil", "Acesso ao local liberado para caminhão e guindaste", "Mobilização", ""],
+  ["CIV-15", "Civil", "Área para armazenamento de materiais e apoio da equipe", "Mobilização", ""],
+  ["CIV-16", "Civil", "Tubulação de chegada do efluente bruto até o ponto de interligação", "Start-up", "Projeto hidráulico"],
+  ["CIV-17", "Civil", "Ponto de lançamento do efluente tratado executado", "Start-up", "Projeto hidráulico"],
+  ["PLA-01", "Planejamento", "Analise de projetos executivos e 3D", "Mobilização", "Projeto hidráulico"],
+  ["PLA-02", "Planejamento", "Definição de equipe para obra", "Mobilização", ""],
+  ["PLA-03", "Planejamento", "Confirmação do envio dos documentos com RH", "Mobilização", ""],
+  ["PLA-04", "Planejamento", "Solicitação de carro ECTAS ou locação", "Mobilização", ""],
+  ["PLA-05", "Planejamento", "Solicitação de hotel", "Mobilização", ""],
+  ["PLA-06", "Planejamento", "Solicitação de passagem aérea (se aplicável)", "Mobilização", ""],
+  ["PLA-07", "Planejamento", "Solicitação da diária", "Mobilização", ""],
+  ["PLA-08", "Planejamento", "Reunião com a equipe de instalação", "Mobilização", ""],
+  ["PLA-09", "Planejamento", "Reunião de alinhamento com cliente", "Mobilização", ""],
+  ["PLA-10", "Planejamento", "Projetos impressos e placas de identificação", "Mobilização", ""],
+  ["PLA-11", "Planejamento", "Criação do grupo no WhatsApp com as informações da obra", "Mobilização", ""],
+  ["PLA-12", "Planejamento", "Conferencia das ferramentas e equipamentos", "Mobilização", ""]
+];
+
+/* ---------------- utilidades ---------------- */
+function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+function senha_() {   // senha do administrador: fica nas Propriedades do script, não no código
+  const pr = PropertiesService.getScriptProperties(); let s = pr.getProperty("SENHA_SUPERVISOR");
+  if (!s && SENHA_SUPERVISOR) { pr.setProperty("SENHA_SUPERVISOR", SENHA_SUPERVISOR); s = SENHA_SUPERVISOR; }
+  return s || "";
+}
+function hash_(senha, sal) { return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, sal + "|" + senha, Utilities.Charset.UTF_8)); }
+const sim_ = v => /^sim$/i.test(String(v == null ? "" : v).trim());
+function limpa_(s, max) { return String(s == null ? "" : s).slice(0, max || 3000); }
+function idObra_(s) { return String(s || "").trim().toUpperCase().replace(/\s+/g, "-").replace(/[^A-Z0-9\-]/g, ""); }
+function norm_(s) { return String(s == null ? "" : s).normalize("NFD").replace(/[̀-ͯ]/g, "").trim().replace(/\s+/g, " ").toUpperCase(); }
+const ativo_ = v => !/^n(ã|a)o$/i.test(String(v).trim());
+
+function planilha_() {
+  const pr = PropertiesService.getScriptProperties();
+  const id = pr.getProperty("PLANILHA_ID");
+  if (id) { try { return SpreadsheetApp.openById(id); } catch (e) { } }
+  const ss = SpreadsheetApp.create(NOME_PLANILHA);
+  pr.setProperty("PLANILHA_ID", ss.getId());
+  return ss;
+}
+
+function aba_(nome, cols) {
+  const ss = planilha_();
+  let sh = ss.getSheetByName(nome);
+  if (!sh) {
+    sh = ss.insertSheet(nome);
+    const p1 = ss.getSheetByName("Página1") || ss.getSheetByName("Sheet1") || ss.getSheetByName("Planilha1");
+    if (p1 && ss.getSheets().length > 1) ss.deleteSheet(p1);
+  }
+  if (sh.getRange(1, 1).getValue() === "" || sh.getRange(1, cols.length).getValue() === "") {
+    sh.getRange(1, 1, 1, cols.length).setValues([cols.map(c => c[1])])
+      .setFontWeight("bold").setBackground("#002B49").setFontColor("#FFFFFF").setWrap(true);
+    sh.setFrozenRows(1);
+    cols.forEach((c, i) => {
+      if (DATAS.indexOf(c[0]) >= 0) sh.getRange(2, i + 1, sh.getMaxRows() - 1, 1).setNumberFormat("dd/MM/yyyy");
+      if (CARIMBO.indexOf(c[0]) >= 0) sh.getRange(2, i + 1, sh.getMaxRows() - 1, 1).setNumberFormat("dd/MM/yyyy HH:mm");
+      if (["id", "obra", "cod", "codigo"].indexOf(c[0]) >= 0) sh.getRange(2, i + 1, sh.getMaxRows() - 1, 1).setNumberFormat("@");
+    });
+  }
+  return sh;
+}
+const abaObras_ = () => aba_("OBRAS", COL_OBRAS);
+const abaReg_ = () => aba_("REGISTRO", COL_REG);
+const abaTec_ = () => aba_("TECNICOS", COL_TEC);
+const abaSup_ = () => aba_("SUPERVISORES", COL_SUP);
+const abaListas_ = () => aba_("LISTAS DE MATERIAIS", COL_LISTAS);
+function abaItens_() {
+  const sh = aba_("ITENS", COL_ITENS);
+  if (sh.getLastRow() < 2) {
+    sh.getRange(2, 1, ITENS_PADRAO.length, 7).setValues(ITENS_PADRAO.map(r => r.concat(["Sim", quemPadrao_({ categoria: r[1], etapa: r[3] })])));
+    sh.setColumnWidth(3, 420);
+  }
+  return sh;
+}
+
+// lê uma aba como lista de objetos (datas viram "aaaa-mm-dd", carimbos viram ISO)
+function ler_(sh, cols) {
+  const n = sh.getLastRow();
+  if (n < 2) return [];
+  return sh.getRange(2, 1, n - 1, cols.length).getValues().map((v, i) => {
+    const o = { _linha: i + 2 };
+    cols.forEach((c, j) => {
+      let x = v[j];
+      if (x instanceof Date) x = CARIMBO.indexOf(c[0]) >= 0 ? x.toISOString() : Utilities.formatDate(x, TZ, "yyyy-MM-dd");
+      // IDs e códigos sempre como texto: a planilha transforma "12345" em número e a obra deixava de ser encontrada
+      if (CHAVES.indexOf(c[0]) >= 0) x = x === null || x === undefined ? "" : String(x).trim();
+      o[c[0]] = x === null || x === undefined ? "" : (typeof x === "number" ? x : String(x));
+    });
+    return o;
+  });
+}
+function valor_(k, x) {
+  if (x === undefined || x === null || x === "") return "";
+  if (DATAS.indexOf(k) >= 0 && /^\d{4}-\d{2}-\d{2}$/.test(x)) { const p = x.split("-"); return new Date(+p[0], +p[1] - 1, +p[2]); }
+  if (CARIMBO.indexOf(k) >= 0) { const d = new Date(x); return isNaN(d) ? "" : d; }
+  return typeof x === "string" ? limpa_(x) : x;
+}
+function linha_(cols, o) { return cols.map(c => valor_(c[0], o[c[0]])); }
+function textoNasChaves_(sh, cols) {   // garante formato texto nas colunas de ID antes de gravar
+  cols.forEach((c, i) => { if (CHAVES.indexOf(c[0]) >= 0) sh.getRange(2, i + 1, Math.max(sh.getMaxRows() - 1, 1), 1).setNumberFormat("@"); });
+}
+
+/* ---------------- técnicos ---------------- */
+function tecnicos_() {
+  return ler_(abaTec_(), COL_TEC).filter(t => t.nome).map(t => ({ nome: String(t.nome).trim(), codigo: String(t.codigo).trim(), telefone: t.telefone, email: t.email || "", ativo: ativo_(t.ativo) }));
+}
+function tecnicoPorCodigo_(cod) {
+  cod = String(cod || "").trim(); if (!cod) return null;
+  const t = tecnicos_().filter(x => x.ativo && x.codigo === cod)[0];
+  return t || null;
+}
+// Obras da aba OBRAS, uma por ID: se a mesma obra estiver repetida, vale o último valor preenchido de cada coluna.
+function obrasJuntas_() {
+  const por = {}, ordem = [];
+  ler_(abaObras_(), COL_OBRAS).forEach(o => { if (!o.id) return;
+    if (!por[o.id]) { por[o.id] = Object.assign({}, o); ordem.push(o.id); return; }
+    COL_OBRAS.forEach(c => { if (o[c[0]] !== "" && o[c[0]] !== undefined) por[o.id][c[0]] = o[c[0]]; }); });
+  return ordem.map(id => por[id]);
+}
+function ehDoTecnico_(o, tec) {
+  if (o.tecnicoLogin) return String(o.tecnicoLogin).toLowerCase() === tec.login;
+  return norm_(o.tecnico) === norm_(tec.nome);
+}
+function obrasDoTecnico_(tec) {
+  const ids = {};
+  obrasJuntas_().forEach(o => { if (ehDoTecnico_(o, tec)) ids[o.id] = true; });
+  return ids;
+}
+
+/* ---------------- login pela plataforma do Diário de Obra ---------------- */
+// sessão do técnico: aberta com o token do Diário, revalidada a cada 15 minutos
+function sessao_(token) {
+  if (!token || !/^[0-9a-f-]{20,}$/i.test(String(token))) return null;
+  const pr = PropertiesService.getScriptProperties(), raw = pr.getProperty("tk_" + token);
+  if (!raw) return null;
+  const t = JSON.parse(raw);
+  if (t.exp < Date.now()) { pr.deleteProperty("tk_" + token); return null; }
+  if (Date.now() - (t.chk || 0) > REVALIDAR_MIN * 60000) {
+    const u = usuarioDiario_(t.d);
+    if (u === false) return { login: t.l, nome: t.n };   // central do Diário fora do ar: mantém a sessão
+    if (!u || u.login !== t.l) { pr.deleteProperty("tk_" + token); return null; }
+    t.chk = Date.now(); t.n = u.nome; pr.setProperty("tk_" + token, JSON.stringify(t));
+  }
+  return { login: t.l, nome: t.n };
+}
+// pergunta à central do Diário quem é o dono do token; null = inválido, false = sem resposta
+function usuarioDiario_(tokenDiario) {
+  if (!tokenDiario) return null;
+  try {
+    const r = UrlFetchApp.fetch(DIARIO_URL, { method: "post", contentType: "text/plain;charset=utf-8", muteHttpExceptions: true,
+      payload: JSON.stringify({ acao: "obras", chave: DIARIO_CHAVE, token: String(tokenDiario) }) });
+    const j = JSON.parse(r.getContentText());
+    if (j.ok && j.usuario && j.usuario.login) return { login: String(j.usuario.login).toLowerCase(), nome: String(j.usuario.nome || j.usuario.login) };
+    if (j.erro === "sessao") return null;
+    return false;
+  } catch (e) { return false; }
+}
+function loginDiario_(b) {
+  const u = usuarioDiario_(b.tokenDiario);
+  if (u === false) return { ok: false, erro: "Não consegui falar com a central do Diário de Obra. Tente de novo." };
+  if (!u) return { ok: false, erro: "sessao_diario" };
+  const pr = PropertiesService.getScriptProperties(), todas = pr.getProperties(), agora = Date.now();
+  Object.keys(todas).forEach(k => { if (k.indexOf("tk_") === 0) { try { if (JSON.parse(todas[k]).exp < agora) pr.deleteProperty(k); } catch (e) { pr.deleteProperty(k); } } });
+  const token = Utilities.getUuid() + Utilities.getUuid().slice(0, 8);
+  pr.setProperty("tk_" + token, JSON.stringify({ l: u.login, n: u.nome, d: String(b.tokenDiario), chk: agora, exp: agora + DIAS_SESSAO * 864e5 }));
+  return { ok: true, token: token, usuario: u };
+}
+// senha do painel = senha do Painel do Diário (conferida na central do Diário, com cache de 10 minutos)
+function senhaDiario_(senha) {
+  if (!senha) return { ok: false, erro: "senha" };
+  const cache = CacheService.getScriptCache();
+  const k = "sd_" + Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, "ckt|" + senha, Utilities.Charset.UTF_8));
+  const c = cache.get(k);
+  if (c) return JSON.parse(c);
+  try {
+    const r = UrlFetchApp.fetch(DIARIO_URL + "?acao=obrasTodas&senha=" + encodeURIComponent(senha) + "&_=" + Date.now(), { muteHttpExceptions: true });
+    const j = JSON.parse(r.getContentText());
+    if (!j.ok) return { ok: false, erro: j.erro === "senha vencida" ? "A senha do Painel do Diário venceu. Troque-a no Painel do Diário." : "senha" };
+    const out = { ok: true,
+      usuarios: (j.usuarios || []).map(u => ({ login: String(u.login).toLowerCase(), nome: String(u.nome || u.login), ativo: u.ativo !== false })),
+      obras: (j.obras || []).map(o => ({ id: String(o.id || "").trim(), nome: String(o.obra || o.nome || ""), local: String(o.local || ""), ativa: o.ativa !== false })).filter(o => o.id) };
+    try { cache.put(k, JSON.stringify(out), 600); } catch (e) { }
+    return out;
+  } catch (e) { return { ok: false, erro: "Não consegui falar com a central do Diário de Obra. Tente de novo." }; }
+}
+// Agenda Técnica: período da equipe na obra e equipamentos do cadastro (lido com a mesma senha do painel)
+function agendaDaSenha_(senha) {
+  try {
+    const r = UrlFetchApp.fetch(AGENDA_URL, { method: "post", contentType: "text/plain;charset=utf-8", muteHttpExceptions: true,
+      payload: JSON.stringify({ painel: true, acao: "listar", senha: senha }) });
+    const j = JSON.parse(r.getContentText());
+    if (!j.ok) return null;
+    const hoje = Utilities.formatDate(new Date(), TZ, "yyyy-MM-dd"), corte = Utilities.formatDate(new Date(Date.now() - 45 * 864e5), TZ, "yyyy-MM-dd");
+    const login = {}; (j.funcionarios || []).forEach(f => { if (f.login) login[f.nome] = f.login; });
+    const porObra = {};
+    (j.lancamentos || []).forEach(l => {
+      const id = String(l.obraId || "").trim().toUpperCase(); if (!id || l.tipo !== "Obra" || l.fim < corte) return;
+      const a = porObra[id] = porObra[id] || { ini: l.ini, fim: l.fim, equipe: [], logins: [] };
+      if (l.ini < a.ini) a.ini = l.ini; if (l.fim > a.fim) a.fim = l.fim;
+      if (a.equipe.indexOf(l.func) < 0) a.equipe.push(l.func);
+      if (login[l.func] && a.logins.indexOf(login[l.func]) < 0) a.logins.push(login[l.func]);
+    });
+    const EQ = ["tanques", "bombas", "sopradores", "agitadores", "dosadoras", "boias", "medidores", "manometros", "gradeamento", "parshall", "filtros"];
+    (j.obras || []).forEach(o => {
+      const id = String(o.id || "").trim().toUpperCase(); if (!id) return;
+      const eq = {}; let tem = false; EQ.forEach(k => { eq[k] = String(o[k] || ""); if (eq[k]) tem = true; });
+      if (!tem) return;
+      (porObra[id] = porObra[id] || { equipe: [], logins: [] }).equip = eq;
+    });
+    const espera = {}; (j.espera || []).forEach(e => { const id = String(e.obra_id || "").trim().toUpperCase(); if (id) espera[id] = { status: e.status, previsao: e.previsao }; });
+    Object.keys(espera).forEach(id => { (porObra[id] = porObra[id] || { equipe: [], logins: [] }).espera = espera[id]; });
+    const out = { hoje: hoje, obras: porObra };
+    PropertiesService.getScriptProperties().setProperty("AGENDA_CACHE", JSON.stringify(out).slice(0, 8500));
+    return out;
+  } catch (e) { return null; }
+}
+function agendaGuardada_() { try { return JSON.parse(PropertiesService.getScriptProperties().getProperty("AGENDA_CACHE") || "null"); } catch (e) { return null; } }
+// itens marcados como N/A sugerido pelo cadastro de equipamentos da Agenda (só quando o cadastro foi preenchido)
+function naAutomatico_(ag) {
+  const eq = ag && ag.equip; if (!eq) return {};
+  const out = {};
+  if (!eq.parshall) out["CIV-09"] = "Cadastro da obra na Agenda: sem calha Parshall";
+  if (!eq.dosadoras) out["CIV-12"] = "Cadastro da obra na Agenda: sem dosadora de químicos";
+  return out;
+}
+
+/* ---------------- app de campo e painel ---------------- */
+function doGet(e) {
+  return json_({ ok: true, app: "Checklist de Pré-Instalação ECTAS" });
+}
+
+function doPost(e) {
+  let b;
+  try { b = JSON.parse(e.postData.contents); } catch (err) { return json_({ ok: false, erro: "formato inválido" }); }
+
+  // Painel do supervisor: mesma senha do Painel do Diário; o nome de quem age vem do próprio painel
+  if (String(b.acao || "").indexOf("sup") === 0) {
+    const sd = senhaDiario_(b.senha);
+    if (!sd.ok) return json_({ ok: false, erro: sd.erro || "senha" });
+    const sup = { nome: limpa_(String(b.nome || "").trim(), 80) || "Supervisor", email: "", admin: true, mestre: false };
+    if (b.acao === "supPing") return json_({ ok: true, nome: sup.nome, admin: true });
+    if (b.acao === "supFoto") return json_(verFoto_(b.id, null));
+    if (b.acao === "supCarregar") return json_(carregar_(null, sup, sd, agendaDaSenha_(b.senha)));
+    const lk = LockService.getScriptLock(); lk.waitLock(25000);
+    try {
+      if (b.acao === "supSalvarObra") return json_(salvarObra_(b.obra || {}, sup));
+      if (b.acao === "supExcluirObra") return json_(excluirObra_(b.id));
+      if (b.acao === "supSalvarItens") return json_(salvarListaItens_(b.itens || []));
+      if (b.acao === "supSalvarRespostas") return json_(salvarItens_(b.mudancas || [], sup.nome, null));
+      if (b.acao === "supSalvarConfig") return json_(salvarConfig_(b.config || {}));
+      if (b.acao === "supTestarEmail") return json_(testarEmail_(sup, b.para));
+      if (b.acao === "supSalvarLista") return json_(salvarLista_(b.lista || {}, sup));
+      if (b.acao === "supExcluirLista") return json_(excluirLista_(b.uid));
+      if (b.acao === "supDecidirMaterial") return json_(decidirMaterial_(b, sup));
+      if (b.acao === "supReabrirConferencia") return json_(reabrirConferencia_(b.uid));
+    } finally { lk.releaseLock(); }
+    return json_({ ok: false, erro: "ação desconhecida" });
+  }
+
+  // App de campo: login do Diário de Obra; cada técnico só mexe nas obras em que é o responsável
+  if (b.acao === "loginDiario") return json_(loginDiario_(b));
+  const tec = sessao_(b.token);
+  if (b.acao === "ping") return json_({ ok: true, codigoOk: !!tec, tecnico: tec ? tec.nome : "" });
+  if (!tec) return json_({ ok: false, erro: "codigo" });
+  const minhas = obrasDoTecnico_(tec);
+  if (b.acao === "verFoto") return json_(verFoto_(b.id, minhas));
+  if (b.acao === "verPdfLista") return json_(verPdfLista_(b.uid, minhas));
+  const lk = LockService.getScriptLock(); lk.waitLock(25000);
+  try {
+    if (b.acao === "carregar") return json_(carregar_(tec));
+    if (b.acao === "salvarItens") return json_(salvarItens_(b.mudancas || [], tec.nome, minhas));
+    if (b.acao === "enviarChecklist") return json_(enviarChecklist_(b.obra, tec.nome, minhas));
+    if (b.acao === "salvarConferencia") return json_(salvarConferencia_(b, tec, minhas));
+    if (b.acao === "foto") {
+      if (!minhas[idObra_(b.obra)]) return json_({ ok: false, erro: "Obra de outro técnico." });
+      return json_(salvarFoto_(b));
+    }
+    return json_({ ok: false, erro: "ação desconhecida" });
+  } finally { lk.releaseLock(); }
+}
+
+// Quem confere o item: Supervisor (planejamento, itens do cliente para a mobilização e materiais) ou Campo (técnico).
+// A coluna "Quem confere" da aba ITENS manda; vazia, vale esta regra.
+function quemPadrao_(i) {
+  const c = norm_(i.categoria), e = norm_(i.etapa || "Mobilização");
+  return (c === "PLANEJAMENTO" || e === "MOBILIZACAO" || c === "MATERIAIS") ? "Supervisor" : "Campo";
+}
+function quem_(i) {
+  const q = norm_(i.quem);
+  if (q === "SUPERVISOR" || q === "CLIENTE") return "Supervisor";
+  if (q === "CAMPO" || q === "TECNICO") return "Campo";
+  return quemPadrao_(i);
+}
+function itens_() {
+  return ler_(abaItens_(), COL_ITENS).filter(i => i.codigo).map(i => ({
+    codigo: String(i.codigo).trim(), categoria: i.categoria, item: i.item, etapa: i.etapa || "Mobilização",
+    referencia: i.referencia, ativo: ativo_(i.ativo), quem: quem_(i)
+  }));
+}
+
+/* ---------------- supervisores ---------------- */
+// Entrada só com a senha: a senha do administrador (Propriedades do script) ou a de um supervisor da aba SUPERVISORES.
+// Por isso cada supervisor tem uma senha diferente (a central não deixa repetir).
+function supervisor_(b) {
+  const senha = String(b.senha || "");
+  if (!senha) return null;
+  if (senha === senha_()) return { nome: "Administrador", email: "", admin: true, mestre: true };
+  const s = ler_(abaSup_(), COL_SUP).filter(x => x.nome && ativo_(x.ativo) && x.sal && hash_(senha, x.sal) === x.hash)[0];
+  if (!s) return null;
+  return { nome: String(s.nome).trim(), email: String(s.email || "").trim(), admin: sim_(s.admin), _linha: s._linha, sal: s.sal };
+}
+function senhaEmUso_(senha, exceto) {   // exceto: nome do supervisor que está trocando a própria senha ("ADMIN" para o administrador)
+  if (exceto !== "ADMIN" && senha === senha_()) return true;
+  return ler_(abaSup_(), COL_SUP).some(x => x.nome && x.sal && norm_(x.nome) !== norm_(exceto || "") && hash_(senha, x.sal) === x.hash);
+}
+function supervisores_() { return ler_(abaSup_(), COL_SUP).filter(x => x.nome).map(x => ({ nome: String(x.nome).trim(), email: x.email || "", ativo: ativo_(x.ativo), admin: sim_(x.admin) })); }
+function salvarSupervisor_(n, sup) {
+  const nome = String(n.nome || "").trim(), email = String(n.email || "").trim();
+  if (!nome) return { ok: false, erro: "Informe o nome do supervisor." };
+  if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return { ok: false, erro: "E-mail inválido." };
+  const sh = abaSup_(), lista = ler_(sh, COL_SUP);
+  const velho = lista.filter(x => norm_(x.nome) === norm_(n.nomeAntigo || nome))[0];
+  if (sup && !sup.admin && ((velho && sim_(velho.admin)) || n.admin)) return { ok: false, erro: "Só o administrador mexe em contas de administrador." };
+  if (lista.some(x => x !== velho && (norm_(x.nome) === norm_(nome) || (email && norm_(x.email) === norm_(email))))) return { ok: false, erro: "Já existe um supervisor com esse nome ou e-mail." };
+  let sal = velho ? velho.sal : "", hash = velho ? velho.hash : "";
+  if (n.senha) { if (String(n.senha).length < 6) return { ok: false, erro: "A senha precisa ter pelo menos 6 caracteres." };
+    if (senhaEmUso_(String(n.senha), velho ? velho.nome : nome)) return { ok: false, erro: "Esta senha já é usada por outro supervisor. Escolha outra: cada supervisor entra só com a própria senha." };
+    sal = Utilities.getUuid(); hash = hash_(String(n.senha), sal); }
+  if (!hash) return { ok: false, erro: "Defina uma senha para o novo supervisor." };
+  const linha = [nome, email, sal, hash, n.ativo === false ? "Não" : "Sim", (sup && !sup.admin) ? "Não" : (n.admin ? "Sim" : "Não")];
+  if (velho) sh.getRange(velho._linha, 1, 1, COL_SUP.length).setValues([linha]); else sh.appendRow(linha);
+  return { ok: true };
+}
+function trocarSenha_(sup, nova) {
+  nova = String(nova || "");
+  if (nova.length < 6) return { ok: false, erro: "A nova senha precisa ter pelo menos 6 caracteres." };
+  if (senhaEmUso_(nova, sup.mestre ? "ADMIN" : sup.nome)) return { ok: false, erro: "Esta senha já é usada por outro supervisor. Escolha outra." };
+  if (sup.mestre) { PropertiesService.getScriptProperties().setProperty("SENHA_SUPERVISOR", nova); return { ok: true }; }
+  const sal = Utilities.getUuid(), sh = abaSup_();
+  sh.getRange(sup._linha, 3, 1, 2).setValues([[sal, hash_(nova, sal)]]);
+  return { ok: true };
+}
+function salvarConfig_(c) {
+  const lista = String(c.avisoEmails || "").split(/[,;\s]+/).filter(x => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
+  PropertiesService.getScriptProperties().setProperty("AVISO_EMAILS", lista.join(", "));
+  return { ok: true, avisoEmails: lista.join(", ") };
+}
+
+/* ---------------- avisos por e-mail ---------------- */
+function emailsSupervisores_() {
+  const l = String(PropertiesService.getScriptProperties().getProperty("AVISO_EMAILS") || "").split(/[,;\s]+/);
+  supervisores_().forEach(s => { if (s.ativo && s.email) l.push(s.email); });
+  return l.filter((x, i) => x && l.indexOf(x) === i).join(",");
+}
+function email_(para, assunto, linhas, link) {
+  if (!para) return false;
+  const html = '<div style="font-family:Arial,sans-serif;font-size:14px;color:#1D1D1B">' +
+    '<div style="background:#002B49;color:#fff;padding:12px 16px;font-weight:bold">Checklist de Pré-Instalação ECTAS</div>' +
+    '<div style="height:4px;background:linear-gradient(90deg,#66D3CD,#0073A8,#002B49)"></div><div style="padding:16px">' +
+    linhas.map(l => "<p style=\"margin:0 0 10px\">" + l + "</p>").join("") +
+    (link ? '<p><a href="' + link + '" style="display:inline-block;background:#0073A8;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:bold">Abrir</a></p>' : "") +
+    '</div></div>';
+  try { MailApp.sendEmail({ to: para, subject: assunto, htmlBody: html, name: "Checklist ECTAS" }); return true; }
+  catch (e) { Logger.log("E-mail não enviado (" + assunto + "): " + e); return false; }
+}
+const esc_ = t => String(t == null ? "" : t).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const nomeObra_ = o => "<b>" + esc_(o.id) + "</b> " + esc_(o.nome || "");
+function emailTecnico_(o) { return ""; }   // no teste o técnico vem do Diário, que não guarda e-mail: o aviso aparece no app
+function testarEmail_(sup, para) {
+  para = String(para || sup.email || "").trim(); if (!para) return { ok: false, erro: "Informe um e-mail." };
+  const ok = email_(para, "Teste de aviso · Checklist ECTAS", ["Este é um e-mail de teste do Checklist de Pré-Instalação ECTAS.", "Se você recebeu, os avisos por e-mail estão funcionando."], APP_SUPERVISOR);
+  return ok ? { ok: true } : { ok: false, erro: "O e-mail não saiu. O dono da central precisa rodar a função instalarAvisos no editor do Apps Script e autorizar o envio de e-mails." };
+}
+// Gatilho diário (instalado por instalarAvisos): obras perto da mobilização sem checklist aprovado e pendências vencidas.
+function avisoDiario() {
+  const hoje = Utilities.formatDate(new Date(), TZ, "yyyy-MM-dd"), em7 = Utilities.formatDate(new Date(Date.now() + 7 * 864e5), TZ, "yyyy-MM-dd");
+  const obras = obrasJuntas_().filter(o => !o.dataRealMob && ["Instalação concluída", "Cancelada"].indexOf(o.situacao) < 0);
+  const perto = obras.filter(o => o.previsaoMob && o.previsaoMob >= hoje && o.previsaoMob <= em7 && !(o.enviadoCampo && o.analise === "Aprovado"));
+  const ativas = {}; obras.forEach(o => ativas[o.id] = o);
+  const vencidas = ler_(abaReg_(), COL_REG).filter(r => ativas[r.obra] && (r.status === "Pendente" || r.status === "Em andamento") && r.prev && r.prev < hoje);
+  if (!perto.length && !vencidas.length) return;
+  const fmt = d => d ? d.slice(8, 10) + "/" + d.slice(5, 7) + "/" + d.slice(0, 4) : "";
+  const linhas = ["<b>Resumo do dia " + fmt(hoje) + "</b>"];
+  if (perto.length) linhas.push("Mobilizam nos próximos 7 dias sem checklist validado:<br>" + perto.map(o => "• " + nomeObra_(o) + " · mobilização " + fmt(o.previsaoMob) + " · " +
+    (!o.liberadoCampo ? "aguardando autorização ao campo" : o.enviadoCampo ? "checklist aguardando análise" : o.analise === "Devolvido" ? "devolvido ao técnico" : "técnico preenchendo") + " (" + esc_(o.tecnico || "sem técnico") + ")").join("<br>"));
+  if (vencidas.length) linhas.push("Pendências com prazo vencido: " + vencidas.length + "<br>" + vencidas.slice(0, 30).map(r => "• " + esc_(r.obra) + " " + esc_(r.cod) + " " + esc_(r.item) + " · " + esc_(r.parte || "sem responsável") + " · prazo " + fmt(r.prev)).join("<br>") + (vencidas.length > 30 ? "<br>…" : ""));
+  email_(emailsSupervisores_(), "Checklist ECTAS · " + (perto.length ? perto.length + " obra(s) mobilizam em até 7 dias" : vencidas.length + " pendência(s) vencida(s)"), linhas, APP_SUPERVISOR);
+}
+/* Rode uma vez pelo editor (Executar > instalarAvisos) e autorize: liga os e-mails e o resumo diário das 7h. */
+function instalarAvisos() {
+  ScriptApp.getProjectTriggers().forEach(t => { if (t.getHandlerFunction() === "avisoDiario") ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger("avisoDiario").timeBased().everyDays(1).atHour(7).inTimezone(TZ).create();
+  const eu = Session.getEffectiveUser().getEmail();
+  email_(eu, "Avisos ligados · Checklist ECTAS", ["Os avisos por e-mail do Checklist de Pré-Instalação estão ligados.", "Todo dia às 7h sai um resumo das obras que mobilizam em até 7 dias e das pendências vencidas."], APP_SUPERVISOR);
+  Logger.log("Avisos instalados. Teste enviado para " + eu);
+}
+
+// tecnico = null: tudo (supervisor). tecnico = {login, nome}: só as obras desse técnico.
+function carregar_(tecnico, sup, sd, agenda) {
+  const obras = {};
+  obrasJuntas_().forEach(o => {
+    if (!o.id) return;
+    if (tecnico && !ehDoTecnico_(o, tecnico)) return;
+    delete o._linha; o.checklist = {}; o.listas = []; obras[o.id] = o;
+  });
+  ler_(abaReg_(), COL_REG).forEach(r => {
+    const o = obras[r.obra]; if (!o || !r.cod) return;
+    let fotos = []; try { fotos = JSON.parse(r.fotos || "[]"); } catch (e) { }
+    o.checklist[r.cod] = { status: r.status || "", parte: r.parte, resp: r.resp, prev: r.prev, concl: r.concl,
+      link: r.link, obs: r.obs, em: r.em, por: r.por, fotos: fotos.map(id => "d:" + id), rev: r.rev || "", revObs: r.revObs || "" };
+  });
+  listas_().forEach(l => { const o = obras[l.obra]; if (!o) return; if (tecnico && !l.enviadaEm) return; o.listas.push(l); });
+  const ag = agenda || agendaGuardada_();
+  Object.keys(obras).forEach(id => { const a = ag && ag.obras ? ag.obras[id] : null; if (a) { obras[id].agenda = a; obras[id].naAuto = naAutomatico_(a); } });
+  const out = { ok: true, itens: itens_(), obras: Object.keys(obras).map(k => obras[k]), agora: new Date().toISOString(), hoje: Utilities.formatDate(new Date(), TZ, "yyyy-MM-dd") };
+  if (tecnico) out.usuario = tecnico;
+  if (!tecnico) {
+    out.planilha = planilha_().getUrl();
+    out.usuarios = sd ? sd.usuarios : []; out.obrasDiario = sd ? sd.obras : []; out.agendaOk = !!agenda;
+    out.tecnicos = (sd ? sd.usuarios : []).filter(u => u.ativo).map(u => ({ nome: u.nome, login: u.login, codigo: "", telefone: "", email: "", ativo: true }));
+    if (sup) { out.eu = { nome: sup.nome, admin: true, mestre: false }; out.supervisores = [];
+      out.config = { avisoEmails: PropertiesService.getScriptProperties().getProperty("AVISO_EMAILS") || "" }; }
+  }
+  return out;
+}
+
+/* ---------------- listas de materiais (PDF da engenharia) ---------------- */
+function listas_() {
+  return ler_(abaListas_(), COL_LISTAS).filter(l => l.uid).map(l => {
+    const js = (t, p) => { try { return JSON.parse(t || p); } catch (e) { return JSON.parse(p); } };
+    return { uid: l.uid, obra: l.obra, arquivo: l.arquivo, titulo: l.titulo, tipo: l.tipo, revisao: l.revisao, itens: js(l.itens, "[]"), pdf: l.pdf ? "s" : "",
+      enviadaEm: l.enviadaEm, por: l.por, conferencia: js(l.conferencia, "{}"), conferidoEm: l.conferidoEm, conferidoPor: l.conferidoPor, analise: js(l.analise, "{}"), em: l.em };
+  });
+}
+function linhaLista_(uid) { return ler_(abaListas_(), COL_LISTAS).filter(l => l.uid === uid)[0] || null; }
+function gravarLista_(o, linha) {
+  const sh = abaListas_();
+  if (linha) sh.getRange(linha, 1, 1, COL_LISTAS.length).setValues([linha_(COL_LISTAS, o)]);
+  else { if (sh.getLastRow() < 2) textoNasChaves_(sh, COL_LISTAS); sh.appendRow(linha_(COL_LISTAS, o)); }
+}
+function salvarLista_(n, sup) {
+  const obra = idObra_(n.obra); if (!obra) return { ok: false, erro: "Lista sem obra." };
+  const itens = (n.itens || []).filter(i => i && i.n !== undefined && i.desc).slice(0, 400).map(i => ({
+    n: limpa_(i.n, 10), cod: limpa_(i.cod, 30), desc: limpa_(i.desc, 300), fab: limpa_(i.fab, 80), ref: limpa_(i.ref, 60),
+    qtd: limpa_(i.qtd, 20), orig: limpa_(i.orig, 20), un: limpa_(i.un, 20), cor: limpa_(i.cor, 20), pag: i.pag || 1 }));
+  if (!itens.length) return { ok: false, erro: "A lista não tem itens." };
+  const json = JSON.stringify(itens);
+  if (json.length > 48000) return { ok: false, erro: "Lista grande demais para a planilha (mais de 400 itens)." };
+  const uid = limpa_(n.uid, 60) || ("L" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+  const velho = linhaLista_(uid);
+  if (velho && velho.conferidoEm) return { ok: false, erro: "Esta lista já foi conferida pelo técnico. Reabra a conferência antes de mudar." };
+  let pdf = velho ? velho.pdf : "";
+  if (n.pdfB64 && !pdf) {
+    try { const nome = obra + " " + limpa_(n.arquivo || "lista.pdf", 120);
+      pdf = pastaObra_(obra).createFile(Utilities.newBlob(Utilities.base64Decode(n.pdfB64), "application/pdf", nome)).getId(); } catch (e) { pdf = ""; }
+  }
+  const o = { uid: uid, obra: obra, arquivo: limpa_(n.arquivo, 150), titulo: limpa_(n.titulo, 150), tipo: limpa_(n.tipo, 10), revisao: limpa_(n.revisao, 30),
+    itens: json, pdf: pdf, enviadaEm: n.enviar ? (velho && velho.enviadaEm ? velho.enviadaEm : new Date().toISOString()) : "", por: n.enviar ? sup.nome : "",
+    conferencia: velho ? velho.conferencia : "", conferidoEm: velho ? velho.conferidoEm : "", conferidoPor: velho ? velho.conferidoPor : "",
+    analise: velho ? velho.analise : "", em: new Date().toISOString() };
+  gravarLista_(o, velho ? velho._linha : 0);
+  if (n.enviar && !(velho && velho.enviadaEm)) {
+    const ob = obrasJuntas_().filter(x => x.id === obra)[0];
+    if (ob) email_(emailTecnico_(ob), "Lista de materiais para conferir: " + obra, ["Olá, " + esc_(ob.tecnico || "") + "!", "A lista " + esc_(o.titulo || o.arquivo) + " da obra " + nomeObra_(ob) + " foi enviada para você conferir no celular."], APP_CAMPO);
+  }
+  return { ok: true, uid: uid };
+}
+function excluirLista_(uid) {
+  const l = linhaLista_(String(uid || "")); if (!l) return { ok: false, erro: "Lista não encontrada." };
+  abaListas_().deleteRow(l._linha); return { ok: true };
+}
+function reabrirConferencia_(uid) {
+  const l = linhaLista_(String(uid || "")); if (!l) return { ok: false, erro: "Lista não encontrada." };
+  l.conferidoEm = ""; l.em = new Date().toISOString(); gravarLista_(l, l._linha); return { ok: true };
+}
+function decidirMaterial_(b, sup) {
+  const l = linhaLista_(String(b.uid || "")); if (!l) return { ok: false, erro: "Lista não encontrada." };
+  let a = {}; try { a = JSON.parse(l.analise || "{}"); } catch (e) { }
+  const n = limpa_(b.n, 10);
+  if (!b.decisao) delete a[n]; else a[n] = { d: b.decisao === "reposicao" ? "reposicao" : "aceito", obs: limpa_(b.obs, 300), prev: limpa_(b.prev, 10), por: sup.nome, em: new Date().toISOString() };
+  l.analise = JSON.stringify(a); l.em = new Date().toISOString(); gravarLista_(l, l._linha);
+  return { ok: true };
+}
+function salvarConferencia_(b, tec, minhas) {
+  const l = linhaLista_(String(b.uid || "")); if (!l) return { ok: false, erro: "Lista não encontrada." };
+  if (!minhas[l.obra]) return { ok: false, erro: "Lista de outra obra." };
+  if (!l.enviadaEm) return { ok: false, erro: "Esta lista ainda não foi enviada ao campo." };
+  if (l.conferidoEm) return { ok: false, erro: "Conferência já enviada ao supervisor." };
+  let atual = {}; try { atual = JSON.parse(l.conferencia || "{}"); } catch (e) { }
+  const c = b.conferencia || {};
+  Object.keys(c).slice(0, 400).forEach(k => { const v = c[k] || {};
+    atual[limpa_(k, 10)] = { s: v.s === "ok" ? "ok" : v.s === "div" ? "div" : "", rec: v.rec === undefined ? "" : limpa_(v.rec, 12), mot: limpa_(v.mot, 20), obs: limpa_(v.obs, 300),
+      fotos: (v.fotos || []).filter(f => String(f).indexOf("d:") === 0).slice(0, 6) }; });
+  l.conferencia = JSON.stringify(atual);
+  if (b.enviar) {
+    let itens = []; try { itens = JSON.parse(l.itens || "[]"); } catch (e) { }
+    const vale = itens.filter(i => i.cor !== "excluido" && i.cor !== "definir");
+    const falta = vale.filter(i => !(atual[i.n] && atual[i.n].s)).length;
+    if (falta) return { ok: false, erro: "Faltam " + falta + " item(ns) sem conferir." };
+    l.conferidoEm = new Date().toISOString(); l.conferidoPor = tec.nome;
+    const div = vale.filter(i => atual[i.n].s === "div").length;
+    const ob = obrasJuntas_().filter(x => x.id === l.obra)[0] || { id: l.obra };
+    email_(emailsSupervisores_(), "Lista de materiais conferida: " + l.obra, [esc_(tec.nome) + " conferiu a lista " + esc_(l.titulo || l.arquivo) + " da obra " + nomeObra_(ob) + ".",
+      (vale.length - div) + " item(ns) conferem · " + div + " divergência(s)."], APP_SUPERVISOR);
+  }
+  l.em = new Date().toISOString(); gravarLista_(l, l._linha);
+  return { ok: true };
+}
+function verPdfLista_(uid, minhas) {
+  const l = linhaLista_(String(uid || "")); if (!l || !l.pdf) return { ok: false, erro: "PDF não encontrado." };
+  if (minhas && !minhas[l.obra]) return { ok: false, erro: "PDF não encontrado." };
+  try { return { ok: true, b64: Utilities.base64Encode(DriveApp.getFileById(l.pdf).getBlob().getBytes()), nome: l.arquivo }; } catch (e) { return { ok: false, erro: "PDF não encontrado." }; }
+}
+
+function salvarObra_(n, sup) {
+  const sh = abaObras_();
+  const id = idObra_(n.id); if (!id) return { ok: false, erro: "Obra sem ID." };
+  juntarRepetidas_(id);
+  const velho = ler_(sh, COL_OBRAS).filter(o => o.id === id)[0] || {};
+  if (!velho._linha) textoNasChaves_(sh, COL_OBRAS);
+  const quem = sup ? sup.nome : "Supervisor";
+  const o = Object.assign({}, velho, n, { id: id, por: quem, em: new Date().toISOString() });
+  delete o.liberadoPor; delete o.analisePor; o.liberadoPor = velho.liberadoPor || ""; o.analisePor = velho.analisePor || "";
+  const autorizou = n.liberadoCampo && !velho.liberadoCampo, decidiu = n.analise !== undefined && n.analise !== (velho.analise || "");
+  if (n.liberadoCampo !== undefined) o.liberadoPor = n.liberadoCampo ? (autorizou ? quem : o.liberadoPor) : "";
+  if (decidiu) o.analisePor = n.analise ? quem : "";
+  if (velho._linha) sh.getRange(velho._linha, 1, 1, COL_OBRAS.length).setValues([linha_(COL_OBRAS, o)]);
+  else sh.appendRow(linha_(COL_OBRAS, o));
+  if (decidiu && n.analise) limparCorrigidos_(id);   // nova análise: "corrigido" da rodada anterior deixa de valer
+  // avisos ao técnico
+  const para = emailTecnico_(o);
+  if (autorizou) email_(para, "Obra liberada para o checklist: " + id, ["Olá, " + esc_(o.tecnico) + "!", "A obra " + nomeObra_(o) + " foi liberada para você preencher o checklist de pré-instalação.", "Entre no app com a sua senha de acesso."], APP_CAMPO);
+  if (decidiu && n.analise === "Devolvido") email_(para, "Checklist devolvido para correção: " + id, ["Olá, " + esc_(o.tecnico) + "!", quem + " devolveu o checklist da obra " + nomeObra_(o) + " para correção.", o.analiseObs ? "Comentário: " + esc_(o.analiseObs) : "", "Abra a aba Corrigir no app, ajuste os itens marcados e envie de novo."].filter(Boolean), APP_CAMPO);
+  if (decidiu && n.analise === "Aprovado") email_(para, "Checklist validado: " + id, ["Olá, " + esc_(o.tecnico) + "!", quem + " validou o checklist da obra " + nomeObra_(o) + ". A obra está liberada para mobilização.", o.analiseObs ? "Comentário: " + esc_(o.analiseObs) : ""].filter(Boolean), APP_CAMPO);
+  return { ok: true, id: id };
+}
+// Se a mesma obra aparece em várias linhas da aba OBRAS, junta tudo na primeira (vale o último valor preenchido de cada coluna).
+function juntarRepetidas_(id) {
+  const sh = abaObras_(), linhas = ler_(sh, COL_OBRAS).filter(o => o.id === id);
+  if (linhas.length < 2) return 0;
+  const junto = {};
+  linhas.forEach(o => COL_OBRAS.forEach(c => { if (o[c[0]] !== "" && o[c[0]] !== undefined) junto[c[0]] = o[c[0]]; }));
+  junto.id = id;
+  sh.getRange(linhas[0]._linha, 1, 1, COL_OBRAS.length).setValues([linha_(COL_OBRAS, junto)]);
+  linhas.slice(1).map(o => o._linha).sort((a, b) => b - a).forEach(l => sh.deleteRow(l));
+  return linhas.length - 1;
+}
+/* Rode uma vez pelo editor: junta as obras repetidas e acerta o formato texto dos IDs. */
+function repararObras() {
+  const sh = abaObras_(); textoNasChaves_(sh, COL_OBRAS); textoNasChaves_(abaReg_(), COL_REG);
+  const ids = ler_(sh, COL_OBRAS).map(o => o.id).filter((x, i, a) => x && a.indexOf(x) === i);
+  let n = 0; ids.forEach(id => n += juntarRepetidas_(id));
+  Logger.log("Linhas repetidas juntadas: " + n + ". Obras: " + JSON.stringify(ler_(sh, COL_OBRAS).map(o => ({ id: o.id, tecnico: o.tecnico, autorizado: o.liberadoCampo }))));
+}
+function limparCorrigidos_(obra) {
+  const sh = abaReg_(), iRev = COL_REG.map(c => c[0]).indexOf("rev") + 1;
+  ler_(sh, COL_REG).forEach(r => { if (r.obra === obra && r.rev === "corrigido") sh.getRange(r._linha, iRev).setValue(""); });
+}
+function excluirObra_(id) {
+  id = idObra_(id); if (!id) return { ok: false, erro: "Obra sem ID." };
+  const so = abaObras_(), sr = abaReg_();
+  const lo = ler_(so, COL_OBRAS).filter(o => o.id === id).map(o => o._linha);
+  if (!lo.length) return { ok: false, erro: "Obra não encontrada." };
+  const lr = ler_(sr, COL_REG).filter(r => r.obra === id).map(r => r._linha);
+  lr.sort((a, b) => b - a).forEach(l => sr.deleteRow(l));
+  lo.sort((a, b) => b - a).forEach(l => so.deleteRow(l));
+  return { ok: true, itens: lr.length };   // as fotos continuam na pasta da obra no Drive
+}
+function excluirTecnico_(nome) {
+  const sh = abaTec_(), t = ler_(sh, COL_TEC).filter(x => norm_(x.nome) === norm_(nome))[0];
+  if (!t) return { ok: false, erro: "Técnico não encontrado." };
+  const obras = ler_(abaObras_(), COL_OBRAS).filter(o => o.id && norm_(o.tecnico) === norm_(nome)).map(o => o.id);
+  if (obras.length) return { ok: false, erro: "Troque o técnico das obras " + obras.join(", ") + " antes de excluir (ou só desative o acesso)." };
+  sh.deleteRow(t._linha); return { ok: true };
+}
+
+function salvarTecnico_(t) {
+  const nome = String(t.nome || "").trim(), codigo = String(t.codigo || "").trim();
+  if (!nome || !/^\d{4,8}$/.test(codigo)) return { ok: false, erro: "Informe o nome e um código de 4 a 8 números." };
+  const sh = abaTec_(), lista = ler_(sh, COL_TEC);
+  if (lista.some(x => x.codigo === codigo && norm_(x.nome) !== norm_(nome))) return { ok: false, erro: "Este código já é de outro técnico." };
+  const velho = lista.filter(x => norm_(x.nome) === norm_(t.nomeAntigo || nome))[0];
+  const email = String(t.email || "").trim();
+  if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return { ok: false, erro: "E-mail do técnico inválido." };
+  const linha = [nome, codigo, limpa_(t.telefone, 40), t.ativo === false ? "Não" : "Sim", email];
+  if (velho) sh.getRange(velho._linha, 1, 1, COL_TEC.length).setValues([linha]);
+  else sh.appendRow(linha);
+  sh.getRange("B:B").setNumberFormat("@");
+  if (velho && norm_(velho.nome) !== norm_(nome)) {   // nome trocado: as obras acompanham
+    const so = abaObras_(), iT = COL_OBRAS.map(c => c[0]).indexOf("tecnico") + 1;
+    ler_(so, COL_OBRAS).forEach(o => { if (norm_(o.tecnico) === norm_(velho.nome)) so.getRange(o._linha, iT).setValue(nome); });
+  }
+  return { ok: true };
+}
+
+// Substitui a lista de itens (aba ITENS) pela lista carregada pelo supervisor a partir da planilha.
+// Itens que saíram da lista ficam com Ativo = Não, para não perder o que já foi respondido.
+function salvarListaItens_(lista) {
+  const novos = lista.filter(i => i && i.codigo && i.item).map(i => [String(i.codigo).trim(), limpa_(i.categoria || "Geral", 80), limpa_(i.item, 500), limpa_(i.etapa || "Mobilização", 40), limpa_(i.referencia, 200), i.ativo === false ? "Não" : "Sim", quem_(i)]);
+  if (!novos.length) return { ok: false, erro: "Lista de itens vazia." };
+  const sh = abaItens_(), cods = {};
+  novos.forEach(r => cods[r[0]] = true);
+  const antigos = ler_(sh, COL_ITENS).filter(i => i.codigo && !cods[String(i.codigo).trim()])
+    .map(i => [String(i.codigo).trim(), i.categoria, i.item, i.etapa, i.referencia, "Não", quem_(i)]);
+  const linhas = novos.concat(antigos);
+  if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, COL_ITENS.length).clearContent();
+  sh.getRange(2, 1, linhas.length, COL_ITENS.length).setValues(linhas);
+  return { ok: true, itens: novos.length };
+}
+
+function salvarItens_(mudancas, autor, minhas) {
+  const sh = abaReg_();
+  const atuais = ler_(sh, COL_REG), porChave = {};
+  atuais.forEach(r => porChave[r.obra + "|" + r.cod] = r);
+  const cat = {}; itens_().forEach(i => cat[i.codigo] = i);
+  const aceitas = [], ignoradas = [], recusadas = [];
+  const doSupervisor = c => !cat[c] || cat[c].quem !== "Campo";   // planejamento e itens do cliente: só o supervisor
+  const info = {}; obrasJuntas_().forEach(o => { info[o.id] = o; });
+  const planejamentoOk = obra => !!(info[obra] && info[obra].liberadoCampo);   // campo liberado só depois da autorização do supervisor
+  const enviadas = {}; Object.keys(info).forEach(id => { if (info[id].enviadoCampo) enviadas[id] = true; });
+  const marcados = {};   // obra devolvida com itens marcados: o técnico só mexe neles
+  atuais.forEach(r => { if (r.rev === "corrigir" || r.rev === "corrigido") (marcados[r.obra] = marcados[r.obra] || {})[r.cod] = true; });
+  mudancas.forEach(m => {
+    const obra = idObra_(m.obra), cod = String(m.cod || "").trim(); if (!obra || !cod) return;
+    const k = obra + "|" + cod;
+    if (minhas) {                                                  // técnico de campo
+      if (!minhas[obra]) { recusadas.push(k); return; }          // obra de outro técnico
+      if (doSupervisor(cod)) { recusadas.push(k); return; }        // item conferido pelo supervisor
+      if (!planejamentoOk(obra)) { recusadas.push(k); return; }   // campo ainda bloqueado
+      if (enviadas[obra]) { recusadas.push(k); return; }          // já enviado ao supervisor: só muda se ele devolver
+      if (info[obra] && info[obra].analise === "Devolvido" && marcados[obra] && !marcados[obra][cod]) { recusadas.push(k); return; }
+    }
+    const d = m.dados || {}, velho = porChave[k];
+    // vale a alteração mais recente: se o servidor já tem uma mais nova, mantém a dele
+    if (velho && velho.em && d.em && new Date(d.em).getTime() < new Date(velho.em).getTime() - 500) { ignoradas.push(k); return; }
+    const fotos = (d.fotos || []).filter(f => String(f).indexOf("d:") === 0).map(f => String(f).slice(2));
+    const it = cat[cod] || {};
+    // supervisor só marcou Aceitar / Corrigir: a resposta continua sendo de quem preencheu
+    const soAnalise = !minhas && velho && ["status", "obs", "parte", "prev", "concl"].every(c => String(d[c] == null ? "" : d[c]) === String(velho[c] == null ? "" : velho[c]));
+    const r = {
+      obra: obra, cod: cod, categoria: it.categoria || "", item: it.item || "", etapa: it.etapa || "",
+      status: d.status || "", parte: d.parte, resp: d.resp, prev: d.prev, concl: d.concl, link: d.link, obs: d.obs,
+      em: d.em || new Date().toISOString(), por: soAnalise ? velho.por : autor,
+      pasta: fotos.length ? pastaObra_(obra).getUrl() : "", fotos: fotos.length ? JSON.stringify(fotos) : "",
+      rev: minhas ? (velho && (velho.rev === "corrigir" || velho.rev === "corrigido") ? "corrigido" : (velho ? velho.rev : ""))
+                  : (d.rev !== undefined ? d.rev : (velho ? velho.rev : "")),
+      revObs: minhas ? (velho ? velho.revObs : "") : (d.revObs !== undefined ? d.revObs : (velho ? velho.revObs : ""))
+    };
+    if (velho) sh.getRange(velho._linha, 1, 1, COL_REG.length).setValues([linha_(COL_REG, r)]);
+    else { if (!atuais.length && !porChave._fmt) { textoNasChaves_(sh, COL_REG); porChave._fmt = true; } sh.appendRow(linha_(COL_REG, r)); porChave[k] = { _linha: sh.getLastRow(), em: r.em, status: r.status, rev: r.rev, revObs: r.revObs }; }
+    if (porChave[k]) { porChave[k].rev = r.rev; porChave[k].revObs = r.revObs; }
+    if (porChave[k]) porChave[k].status = r.status;
+    aceitas.push(k);
+  });
+  return { ok: true, aceitas: aceitas, ignoradas: ignoradas, recusadas: recusadas };
+}
+
+// O técnico envia o checklist preenchido: a obra aparece como "Preenchido" no painel do supervisor.
+function enviarChecklist_(obraId, tecnico, minhas) {
+  const id = idObra_(obraId);
+  if (!minhas[id]) return { ok: false, erro: "Obra de outro técnico." };
+  juntarRepetidas_(id);
+  const sh = abaObras_(), o = ler_(sh, COL_OBRAS).filter(x => x.id === id)[0];
+  if (!o || !o.liberadoCampo) return { ok: false, erro: "A obra ainda não foi autorizada para o campo." };
+  if (o.enviadoCampo) return { ok: true, jaEnviado: true };
+  const reg = {}; ler_(abaReg_(), COL_REG).forEach(r => { if (r.obra === id) reg[r.cod] = r; });
+  const campo = itens_().filter(i => i.ativo && i.quem === "Campo");
+  const faltam = campo.filter(i => !(reg[i.codigo] && reg[i.codigo].status)).map(i => i.codigo);
+  if (faltam.length) return { ok: false, erro: "Faltam " + faltam.length + " item(ns) sem resposta: " + faltam.join(", ") };
+  const incompletos = campo.filter(i => { const r = reg[i.codigo]; return r.status === "Pendente" && (!r.parte || !r.prev || !r.fotos); }).map(i => i.codigo);
+  if (incompletos.length) return { ok: false, erro: "Itens com Não precisam de quem resolve, prazo e foto: " + incompletos.join(", ") };
+  const semCorrecao = campo.filter(i => reg[i.codigo].rev === "corrigir").map(i => i.codigo);
+  if (semCorrecao.length) return { ok: false, erro: "Corrija os itens devolvidos pelo supervisor: " + semCorrecao.join(", ") };
+  const n = Object.assign({}, o, { enviadoCampo: new Date().toISOString(), enviadoPor: tecnico, analise: "", analiseEm: "", analiseObs: o.analise === "Devolvido" ? o.analiseObs : "" });
+  sh.getRange(o._linha, 1, 1, COL_OBRAS.length).setValues([linha_(COL_OBRAS, n)]);
+  const nao = campo.filter(i => reg[i.codigo].status === "Pendente").length, na = campo.filter(i => reg[i.codigo].status === "Não aplicável").length;
+  email_(emailsSupervisores_(), "Checklist preenchido para analisar: " + id, [
+    esc_(tecnico) + " enviou o checklist da obra " + nomeObra_(o) + ".",
+    (campo.length - nao - na) + " Sim · " + nao + " Não · " + na + " N/A.",
+    o.analise === "Devolvido" ? "É o reenvio depois da devolução para correção." : "", "Abra o painel para avaliar os itens e validar."].filter(Boolean), APP_SUPERVISOR);
+  return { ok: true };
+}
+
+function pastaObra_(obra) {
+  const pr = PropertiesService.getScriptProperties();
+  const chave = "PASTA_" + obra, id = pr.getProperty(chave);
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { } }
+  const raiz = pasta_(PASTA_FOTOS);
+  const it = raiz.getFoldersByName(obra);
+  const f = it.hasNext() ? it.next() : raiz.createFolder(obra);
+  pr.setProperty(chave, f.getId());
+  return f;
+}
+function pasta_(nome) { const it = DriveApp.getFoldersByName(nome); return it.hasNext() ? it.next() : DriveApp.createFolder(nome); }
+
+function salvarFoto_(b) {
+  const obra = idObra_(b.obra), cod = limpa_(b.item, 20);
+  if (!obra || !b.b64) return { ok: false, erro: "foto sem obra" };
+  const nome = obra + " " + cod + " " + Utilities.formatDate(new Date(), TZ, "yyyy-MM-dd HHmmss") + ".jpg";
+  const arq = pastaObra_(obra).createFile(Utilities.newBlob(Utilities.base64Decode(b.b64), "image/jpeg", nome))
+    .setDescription(limpa_(b.legenda, 500));
+  return { ok: true, id: arq.getId() };
+}
+
+// minhas = null (supervisor): qualquer foto do checklist. Senão, só fotos das obras do técnico.
+function verFoto_(id, minhas) {
+  try {
+    const f = DriveApp.getFileById(String(id));
+    const raiz = pasta_(PASTA_FOTOS).getId();
+    const pais = f.getParents(); let ok = false;
+    while (pais.hasNext() && !ok) {
+      const p = pais.next(); const avos = p.getParents(); let naRaiz = false;
+      while (avos.hasNext()) if (avos.next().getId() === raiz) naRaiz = true;
+      if (naRaiz && (minhas === null || minhas[p.getName()])) ok = true;
+    }
+    if (!ok) return { ok: false, erro: "foto não encontrada" };
+    return { ok: true, b64: Utilities.base64Encode(f.getBlob().getBytes()) };
+  } catch (e) { return { ok: false, erro: "foto não encontrada" }; }
+}
+
+/* Rode uma vez pelo editor: cria a planilha, as abas e a pasta de fotos. */
+function configurar() {
+  abaObras_(); abaReg_(); abaItens_(); abaListas_(); pasta_(PASTA_FOTOS);
+  UrlFetchApp.fetch(DIARIO_URL + "?acao=ping&_=" + Date.now(), { muteHttpExceptions: true });   // pede a autorização de acesso externo
+  Logger.log("Planilha: " + planilha_().getUrl());
+}
